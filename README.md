@@ -22,13 +22,11 @@ The engine boots a real FM-1 firmware package (`.fwsc`), draws the front panel (
 - **Firmware selector in the toolbar**
   - Lists every `.fwsc` file placed **next to the app** or in a **`firmware` folder next to the app**.
   - Works as a **search field**: type to get ranked suggestions (prefix, then substring, then in-order letters). Enter or a click loads the firmware.
-  - Arrow keys and hover only highlight rows; nothing loads until you click or press Enter.
-  - Click the name to select all of it. The chevron shows the full list. Firmwares seen using MIDI are marked with ♪.
+  - Firmwares seen using MIDI are marked with ♪.
   - Switching firmware restarts the engine on it. Each firmware keeps its own flash (saved patches) in `~/Library/Application Support/FM-1 Emulator/`.
   - *Firmware ▸ Open Firmware File…* adds a firmware from anywhere.
 - **Play from the computer keyboard**
   - The default layout matches the original: `A W S E D F T G Y H U J K O L P ; '` play C4–F5, `Z`/`X` change octave, `Space` is PLAY, `⇧Space` is REC, `1`…`0` are the function buttons, arrows and `, .` turn the encoders.
-  - Handled keys never reach macOS, so there is no error beep.
   - Mouse and scroll wheel work on the panel: click keys, drag or scroll knobs.
 - **Key mapping preferences (⌘,)** – assign any key or combination (⇧ ⌃ ⌥ ⌘) to every note, panel button, encoder direction (SELECT, PRESETS, ALGORITHM, KNOB 1–4), MASTER volume, next/previous firmware, WAV recording, controller labels and all-notes-off. Conflicts move automatically; Delete clears; Restore Defaults is one click away.
 - **MIDI**
