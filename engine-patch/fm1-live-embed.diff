@@ -1,0 +1,681 @@
+--- source/fm1-emu-master/crates/fm1-live/src/main.rs	2026-12-11 17:38:41
++++ /private/tmp/claude-501/s/601050029055/scratchpad/build/fm1-emu/crates/fm1-live/src/main.rs	2026-12-14 10:58:45
+@@ -181,6 +181,16 @@
+     host: Option<std::net::IpAddr>,
+     /// --headless: no window, no sound and no MIDI inputs; --remote is the way in
+     headless: bool,
++    /// --embed: no window of its own: the panel's frames on stdout, input as lines on stdin (a host app draws and feeds it)
++    embed: bool,
++    /// --midi-filter N: only channel N's messages (1..16) from the inputs; 0: all
++    midi_filter: u8,
++    /// --midi-out NAME|virtual: USB-MIDI from the firmware goes to the output whose name contains NAME, or to a virtual port
++    midi_out: Option<String>,
++    /// --midi-out-ch N: channel messages to the output are moved to channel N (0: as sent)
++    midi_out_ch: u8,
++    /// --midi-list: print the MIDI inputs and outputs, and exit
++    midi_list: bool,
+ }
+ 
+ /// The firmware catalog web/firmwares.json as (id, name, version, package path): each package is
+@@ -241,7 +251,7 @@
+                        record: None, lcd_only: false, name: "Felucca".into(), fwsc: None, syx: None, midi: "all".into(), midi_ch: 0,
+                        flaky_core1: None, cpu1_survives: false, seed: None, flash: None, usb: false, theme: "default".into(),
+                        flash_part: fm1_soc::FlashPart::P25q80, latency_ms: AUDIO_TARGET_DEFAULT_MS, buffer: None, exclusive: false,
+-                       map: "auto".into(), midi_log: false, remote: None, host: None, headless: false };
++                       map: "auto".into(), midi_log: false, remote: None, host: None, headless: false, embed: false, midi_filter: 0, midi_out: None, midi_out_ch: 0, midi_list: false };
+     let mut i = 1;
+     while i < a.len() {
+         if a[i] == "--usb" {
+@@ -259,6 +269,25 @@
+             i += 1;
+             continue;
+         }
++        if a[i] == "--midi-list" {
++            o.midi_list = true;
++            i += 1;
++            continue;
++        }
++        if matches!(a[i].as_str(), "--midi-filter" | "--midi-out" | "--midi-out-ch") && i + 1 < a.len() {
++            match a[i].as_str() {
++                "--midi-filter" => o.midi_filter = a[i + 1].parse().unwrap_or(0).min(16),
++                "--midi-out" => o.midi_out = Some(a[i + 1].clone()),
++                _ => o.midi_out_ch = a[i + 1].parse().unwrap_or(0).min(16),
++            }
++            i += 2;
++            continue;
++        }
++        if a[i] == "--embed" {
++            o.embed = true;
++            i += 1;
++            continue;
++        }
+         if a[i] == "--headless" {
+             o.headless = true;
+             i += 1;
+@@ -1318,33 +1347,71 @@
+ struct UsbPorts {
+     out: Option<midir::MidiOutputConnection>,
+     _inp: Option<midir::MidiInputConnection<()>>,
++    /// --midi-out NAME: a real output the device's MIDI goes to (--midi-out-ch: on this channel)
++    real: Option<midir::MidiOutputConnection>,
++    real_name: Option<String>,
++    virtual_out: bool,
++    out_ch: u8,
++    /// the device has a MIDI endpoint (for the host app)
++    pub midi: bool,
+ }
+ 
+ impl UsbPorts {
++    fn configured(o_out: &Option<String>, out_ch: u8) -> UsbPorts {
++        let (virtual_out, real_name) = match o_out.as_deref() {
++            None | Some("virtual") => (true, None),
++            Some(n) => (false, Some(n.to_string())),
++        };
++        let mut p = UsbPorts { virtual_out, real_name, out_ch, ..Default::default() };
++        if let Some(n) = p.real_name.clone() {
++            if let Ok(mo) = midir::MidiOutput::new("fm1-live") {
++                let port = mo.ports().into_iter().find(|q| mo.port_name(q).is_ok_and(|x| x.to_lowercase().contains(&n.to_lowercase())));
++                match port {
++                    Some(q) => match mo.connect(&q, "fm1-live out") {
++                        Ok(c) => { eprintln!("MIDI out: {n}"); p.real = Some(c) }
++                        Err(e) => eprintln!("MIDI out: {n}: {e}"),
++                    },
++                    None => eprintln!("MIDI out: no output matching {n:?}"),
++                }
++            }
++        }
++        p
++    }
++
+     /// The bus's news, MIDI both ways.
+     fn service(&mut self, m: &mut Machine, rx: &mpsc::Receiver<Vec<u8>>, tx: &mpsc::Sender<Vec<u8>>) {
+         while let Ok(msg) = rx.try_recv() {
+             m.soc.usb.midi_send(&msg);
+         }
++        let has_midi = m.soc.usb.has_midi();
+         for ev in m.soc.usb.events.drain(..) {
+             match ev {
+                 fm1_soc::usb::UsbEvent::Configured { product, vid, pid } => {
+                     let name = format!("{product} (emu)");
++                    self.midi = has_midi;
+                     self.open(&name, tx);
+-                    let ok = self.out.is_some() && self._inp.is_some();
++                    let ok = (self.out.is_some() || !self.virtual_out) && self._inp.is_some();
+                     eprintln!("USB: \"{product}\" ({vid:04x}:{pid:04x}) on the bus{}", if ok { format!(", MIDI device \"{name}\"") } else { ", no MIDI device (virtual ports failed)".into() });
+                 }
+                 fm1_soc::usb::UsbEvent::Detached => {
+                     eprintln!("USB: the device left the bus");
+-                    *self = UsbPorts::default();
++                    self.out = None;
++                    self._inp = None;
++                    self.midi = false;
+                 }
+                 fm1_soc::usb::UsbEvent::Failed(why) => eprintln!("USB: enumeration failed: {why}"),
+             }
+         }
+-        for msg in m.soc.usb.midi_take() {
++        for mut msg in m.soc.usb.midi_take() {
++            if self.out_ch != 0 && !msg.is_empty() && (0x80..0xf0).contains(&msg[0]) {
++                msg[0] = (msg[0] & 0xf0) | (self.out_ch - 1);
++            }
+             if let Some(out) = self.out.as_mut() {
+                 let _ = out.send(&msg);
+             }
++            if let Some(out) = self.real.as_mut() {
++                let _ = out.send(&msg);
++            }
+         }
+     }
+ }
+@@ -1354,7 +1421,7 @@
+     #[cfg(unix)]
+     fn open(&mut self, name: &str, tx: &mpsc::Sender<Vec<u8>>) {
+         use midir::os::unix::{VirtualInput, VirtualOutput};
+-        self.out = midir::MidiOutput::new("fm1-live").ok().and_then(|o| o.create_virtual(name).ok());
++        self.out = if self.virtual_out { midir::MidiOutput::new("fm1-live").ok().and_then(|o| o.create_virtual(name).ok()) } else { None };
+         self._inp = midir::MidiInput::new("fm1-live").ok().and_then(|mut i| {
+             i.ignore(midir::Ignore::None);
+             let tx = tx.clone();
+@@ -1470,6 +1537,11 @@
+         Key::Key6 => 7, Key::Key7 => 8, Key::Key8 => 9, Key::Key9 => 10, Key::Key0 => 11,
+         _ => return None,
+     })
++}
++
++/// `--midi`: "all", "none", or names (a part of each, `|` between them).
++fn midi_wants(want: &str, name: &str) -> bool {
++    want == "all" || want.split('|').any(|w| !w.is_empty() && name.to_lowercase().contains(&w.to_lowercase()))
+ }
+ 
+ /// The MIDI inputs `--midi` asks for, by name.
+@@ -1479,7 +1551,7 @@
+     }
+     let Ok(probe) = midir::MidiInput::new("fm1-live") else { return Vec::new() };
+     probe.ports().iter().filter_map(|p| probe.port_name(p).ok())
+-        .filter(|n| o.midi == "all" || n.to_lowercase().contains(&o.midi.to_lowercase()))
++        .filter(|n| midi_wants(&o.midi, n))
+         .collect()
+ }
+ 
+@@ -1500,15 +1572,18 @@
+     };
+     for port in probe.ports() {
+         let Ok(name) = probe.port_name(&port) else { continue };
+-        if o.midi != "all" && !name.to_lowercase().contains(&o.midi.to_lowercase()) {
++        if !midi_wants(&o.midi, &name) {
+             continue;
+         }
+         let Ok(mut input) = midir::MidiInput::new("fm1-live") else { continue };
+         input.ignore(midir::Ignore::None);
+-        let (tx, ch, mapping) = (tx.clone(), o.midi_ch, control.clone());
++        let (tx, ch, mapping, filter) = (tx.clone(), o.midi_ch, control.clone(), o.midi_filter);
+         // (--map auto: only the controller the profile is for; a DAW's port plays as it comes)
+         let mapped = control.maps(&name);
+         let got = input.connect(&port, "fm1-live in", move |_, msg, _| {
++            if filter != 0 && !msg.is_empty() && (0x80..0xf0).contains(&msg[0]) && (msg[0] & 0x0f) != filter - 1 {
++                return;
++            }
+             if mapped && !msg.is_empty() && msg[0] != 0xf0 {
+                 mapping.feed(msg, &tx);
+                 return;
+@@ -1753,6 +1828,22 @@
+         }
+         return bench(&o, ms, theme);
+     }
++    if o.midi_list {
++        if let Ok(i) = midir::MidiInput::new("fm1-live") {
++            for p in i.ports() {
++                if let Ok(n) = i.port_name(&p) { println!("in\t{n}"); }
++            }
++        }
++        if let Ok(out) = midir::MidiOutput::new("fm1-live") {
++            for p in out.ports() {
++                if let Ok(n) = out.port_name(&p) { println!("out\t{n}"); }
++            }
++        }
++        return;
++    }
++    if o.embed {
++        REPORTS_TO_STDERR.store(true, Ordering::Relaxed); // stdout carries the frames
++    }
+     let mut m = match Machine::new(&o) {
+         Ok(m) => m,
+         Err(e) => {
+@@ -1850,12 +1941,15 @@
+     let recorder: Arc<Mutex<Option<wav::Wav>>> = Arc::new(Mutex::new(None));
+ 
+     let audio_ok = _stream.is_some() || exclusive_on;
++    // bit 0: the firmware set the MIDI IN jack's UART up; bit 1: its USB device has MIDI endpoints
++    let midi_state = Arc::new(std::sync::atomic::AtomicU8::new(0));
+     let emu = {
+         let (ring, lcd, leds, pads, status, quit) = (ring.clone(), lcd.clone(), leds.clone(), pads.clone(), status.clone(), quit.clone());
+         let flash = o.flash.clone();
+         let recorder = recorder.clone();
+         let floor_ms = o.latency_ms;
+         let headless = o.headless;
++        let (midi_out, out_ch, midi_state) = (o.midi_out.clone(), o.midi_out_ch, midi_state.clone());
+         std::thread::spawn(move || {
+             let _priority = high_priority();
+             let start = Instant::now();
+@@ -1863,7 +1957,7 @@
+             let mut last_lcd = Instant::now();
+             let mut last_stat = Instant::now();
+             let (mut stat_emu, mut stat_wall) = (0u64, Instant::now());
+-            let mut usb_ports = UsbPorts::default();
++            let mut usb_ports = UsbPorts::configured(&midi_out, out_ch);
+             let mut target = AudioTarget::new(floor_ms, Instant::now());
+             let mut underruns_seen = 0u64;
+             let mut audio_lost = false;
+@@ -1946,6 +2040,7 @@
+                     last_lcd = Instant::now();
+                 }
+                 if last_stat.elapsed() >= Duration::from_millis(500) {
++                    midi_state.store(m.soc.periph.midi_in_ready() as u8 | (usb_ports.midi as u8) << 1, Ordering::Relaxed);
+                     let e = m.soc.periph.ms();
+                     let speed = (e - stat_emu) as f64 / stat_wall.elapsed().as_secs_f64() / 1000.0;
+                     let buffered = ring.q.lock().unwrap().len() as f64 / 88.2;
+@@ -1980,6 +2075,19 @@
+         std::thread::sleep(Duration::from_millis(100)); // (FM1.quit's answer leaves before the program does)
+         return;
+     }
++    if o.embed && board == fm1_soc::Board::Fm1 {
++        embed_loop(&o, &tx, &lcd, &leds, &status, &control, &recorder, &midi_state, theme, pot);
++        quit.store(true, Ordering::Relaxed);
++        let _ = emu.join();
++        let last = recorder.lock().unwrap().take();
++        if let Some(w) = last {
++            match w.finish() {
++                Ok(p) => eprintln!("recorded {}", p.display()),
++                Err(e) => eprintln!("recording: {e}"),
++            }
++        }
++        return;
++    }
+     if board == fm1_soc::Board::Smk37 {
+         window_smk(&o, &tx, &lcd, &leds, &pads, &status);
+         quit.store(true, Ordering::Relaxed);
+@@ -2309,7 +2417,380 @@
+         restart(&args);
+     }
+ }
++
++/// `--embed`: the panel without a window of its own, for a host program (the macOS app) that shows
++/// it and feeds it. Frames go to stdout as `FM1F` + width, height, first row, row count (u32 little endian)
++/// + those rows' pixels (only the rows that changed since the last frame) (0x00RRGGBB as u32 little endian: B, G, R, 0 in memory), when the picture changed,
++/// 60 a second at most. Input is a line each on stdin:
++///   m X Y D       the pointer at X,Y (panel pixels), D = 1 while the left button is down
++///   s X Y DY      the scroll wheel over X,Y
++///   k ID D [VEL]  key or button ID (0..40) down (D=1) or up: the computer keyboard
++///   e N CLICKS    encoder N turned
++///   pot V | potd D  the MASTER pot, 0..1023: set, or moved by D
++///   rec | labels | quit
++/// Lines on stderr that start with `@` are for the host: `@status TEXT`, `@rec PATH|off`.
++fn embed_loop(o: &Opts, tx: &mpsc::Sender<Action>, lcd: &Arc<Mutex<Vec<u16>>>, leds: &Arc<Mutex<[f32; 41]>>,
++              status: &Arc<Mutex<String>>, control: &Arc<ctl::Ctl>, recorder: &Arc<Mutex<Option<wav::Wav>>>,
++              midi_state: &Arc<std::sync::atomic::AtomicU8>, theme: &'static panel::Theme, mut pot: u16) {
++    use std::io::{Read, Write};
++    let (lines_tx, lines_rx) = mpsc::channel::<String>();
++    std::thread::spawn(move || {
++        let mut buf = Vec::new();
++        let mut chunk = [0u8; 4096];
++        let mut stdin = std::io::stdin().lock();
++        loop {
++            match stdin.read(&mut chunk) {
++                Ok(0) | Err(_) => {
++                    let _ = lines_tx.send("quit".into()); // the host is gone
++                    return;
++                }
++                Ok(n) => {
++                    buf.extend_from_slice(&chunk[..n]);
++                    while let Some(p) = buf.iter().position(|&b| b == b'\n') {
++                        let line: Vec<u8> = buf.drain(..=p).collect();
++                        if lines_tx.send(String::from_utf8_lossy(&line).trim().to_string()).is_err() {
++                            return;
++                        }
++                    }
++                }
++            }
++        }
++    });
+ 
++    let base = panel::base(theme);
++    let mut buf = vec![0u32; W * H];
++    let mut sent = vec![0u32; W * H];
++    let mut fb = Vec::new();
++    let mut kb_down = [false; 41];
++    let mut enc_clicks = [0i32; 7];
++    let mut turning = [0u32; 8];
++    let mut scroll_acc = [0f32; 8];
++    let mut grab: Option<Ctl> = None;
++    let mut was_pressed = false;
++    let mut mouse_vel = 0u8;
++    let (mut last_y, mut drag_acc) = (0f32, 0f32);
++    let mut mouse = (0f32, 0f32);
++    let mut labels = false;
++    let mut down = [false; 41];
++    let mut last_status = String::new();
++    let mut last_learning: Option<String> = None;
++    let mut last_midi = 0u8;
++    let mut last_status_at = Instant::now() - Duration::from_secs(1);
++    let mut first = true;
++    let mut last_frame = Instant::now();
++    let mut out = std::io::stdout();
++    'run: loop {
++        let t0 = Instant::now();
++        let mut scrolls: Vec<(f32, f32, f32)> = Vec::new();
++        while let Ok(line) = lines_rx.try_recv() {
++            let f: Vec<&str> = line.split_whitespace().collect();
++            let num = |i: usize| f.get(i).and_then(|x| x.parse::<f32>().ok());
++            match f.first().copied() {
++                Some("m") => {
++                    if let (Some(x), Some(y), Some(d)) = (num(1), num(2), num(3)) {
++                        mouse = (x, y);
++                        let pressed = d != 0.0;
++                        // a press and its release inside one batch still count: handle each at once
++                        if pressed != was_pressed || pressed {
++                            mouse_event(mouse, pressed, &mut was_pressed, &mut grab, &mut last_y, &mut drag_acc, &mut mouse_vel,
++                                        &mut pot, &mut turning, &mut enc_clicks, tx);
++                        }
++                    }
++                }
++                Some("s") => {
++                    if let (Some(x), Some(y), Some(dy)) = (num(1), num(2), num(3)) {
++                        scrolls.push((x, y, dy));
++                    }
++                }
++                Some("k") => {
++                    if let (Some(id), Some(d)) = (num(1), num(2)) {
++                        let id = id as usize;
++                        if id < 41 {
++                            kb_down[id] = d != 0.0;
++                            if d != 0.0 && id >= 14 {
++                                let vel = num(3).map_or(100, |v| v.clamp(1.0, 127.0) as u8);
++                                let _ = tx.send(Action::KeyVel { vel });
++                            }
++                            if (kb_down[id] != down[id]) && !matches!(grab, Some(Ctl::Key(k) | Ctl::Btn(k)) if k as usize == id) {
++                                down[id] = kb_down[id];
++                                let _ = tx.send(Action::Key { id: id as u8, down: down[id] });
++                            }
++                        }
++                    }
++                }
++                Some("e") => {
++                    if let (Some(i), Some(c)) = (num(1), num(2)) {
++                        let i = i as usize;
++                        if i < 7 {
++                            enc_clicks[i] += c as i32;
++                            turning[i] = 10;
++                            let _ = tx.send(Action::Enc { enc: ENCS[i].1, clicks: c as i32 });
++                        }
++                    }
++                }
++                Some("pot") => {
++                    if let Some(v) = num(1) {
++                        pot = v.clamp(0.0, 1023.0) as u16;
++                        turning[7] = 10;
++                        let _ = tx.send(Action::Adc { ch: 4, value: pot });
++                    }
++                }
++                Some("potd") => {
++                    if let Some(d) = num(1) {
++                        pot = (pot as f32 + d).clamp(0.0, 1023.0) as u16;
++                        turning[7] = 10;
++                        let _ = tx.send(Action::Adc { ch: 4, value: pot });
++                    }
++                }
++                Some("rec") => {
++                    toggle_record(recorder, &o.name);
++                    match recorder.lock().unwrap().as_ref() {
++                        Some(w) => eprintln!("@rec {}", w.path.display()),
++                        None => eprintln!("@rec off"),
++                    }
++                }
++                Some("labels") => labels = !labels,
++                Some("rc") | Some("unbind") if control.on => {
++                    // right-click a control: MIDI learn (again: cancel); `unbind` while learning clears it
++                    let unbind = f[0] == "unbind";
++                    if let (Some(x), Some(y)) = (num(1), num(2)) {
++                        let mut mp = control.mapper.lock().unwrap();
++                        if unbind {
++                            if let Some(t) = mp.learning() {
++                                let t = if matches!(t, fm1_map::Target::Key(_)) { fm1_map::Target::Keys } else { t };
++                                mp.learn(None);
++                                mp.unbind(t);
++                                let p = mp.profile().clone();
++                                drop(mp);
++                                if o.map.ends_with(".json") { let _ = std::fs::write(&o.map, p.to_json()); }
++                            }
++                        } else if let Some(c) = panel::hit(x, y) {
++                            let t = ctl::target_of(c);
++                            if mp.learning() == Some(t) {
++                                mp.learn(None);
++                            } else {
++                                mp.learn(Some(t));
++                                labels = true;
++                            }
++                        }
++                    }
++                }
++                Some("learn-off") => control.mapper.lock().unwrap().learn(None),
++                Some("reload-map") => {}
++                Some("quit") => break 'run,
++                _ => {}
++            }
++        }
++        for (x, y, dy) in scrolls {
++            let (mx, my) = (x, y);
++            match panel::hit(mx, my) {
++                Some(Ctl::Enc(i)) => {
++                    scroll_acc[i] += dy;
++                    while scroll_acc[i] >= 1.0 {
++                        scroll_acc[i] -= 1.0;
++                        enc_clicks[i] += 1;
++                        turning[i] = 10;
++                        let _ = tx.send(Action::Enc { enc: ENCS[i].1, clicks: 1 });
++                    }
++                    while scroll_acc[i] <= -1.0 {
++                        scroll_acc[i] += 1.0;
++                        enc_clicks[i] -= 1;
++                        turning[i] = 10;
++                        let _ = tx.send(Action::Enc { enc: ENCS[i].1, clicks: -1 });
++                    }
++                }
++                Some(Ctl::Pot) => {
++                    pot = (pot as f32 + dy * 24.0).clamp(0.0, 1023.0) as u16;
++                    turning[7] = 10;
++                    let _ = tx.send(Action::Adc { ch: 4, value: pot });
++                }
++                _ => {}
++            }
++        }
++        let _ = mouse;
++        // the controller's events and encoder/pot moves (MIDI inputs)
++        let midi_down;
++        {
++            let mut v = control.view.lock().unwrap();
++            midi_down = v.down;
++            for i in 0..7 {
++                if v.enc[i] != 0 {
++                    enc_clicks[i] += v.enc[i];
++                    turning[i] = 10;
++                    v.enc[i] = 0;
++                }
++            }
++            if let Some(p) = v.pot.take() {
++                pot = p;
++                turning[7] = 10;
++            }
++            let events = std::mem::take(&mut v.events);
++            drop(v);
++            for e in events {
++                match e {
++                    ctl::Ui::Labels => labels = !labels,
++                    ctl::Ui::Record => toggle_record(recorder, &o.name),
++                    ctl::Ui::Learned => {
++                        let p = control.mapper.lock().unwrap().profile().clone();
++                        if o.map.ends_with(".json") {
++                            match std::fs::write(&o.map, p.to_json()) {
++                                Ok(()) => eprintln!("@learned"),
++                                Err(e) => eprintln!("@error cannot save the MIDI map: {e}"),
++                            }
++                        }
++                    }
++                    _ => {}
++                }
++            }
++        }
++        // the mouse's grab holds its key or button down
++        let mut want = kb_down;
++        if let Some(Ctl::Key(id) | Ctl::Btn(id)) = grab {
++            want[id as usize] = true;
++        }
++        for id in 0..41 {
++            if want[id] != down[id] {
++                down[id] = want[id];
++                if want[id] && id >= 14 && matches!(grab, Some(Ctl::Key(k)) if k as usize == id) {
++                    let _ = tx.send(Action::KeyVel { vel: mouse_vel });
++                }
++                let _ = tx.send(Action::Key { id: id as u8, down: want[id] });
++            }
++        }
++        for t in turning.iter_mut() {
++            *t = t.saturating_sub(1);
++        }
++        {
++            fb.clone_from(&lcd.lock().unwrap());
++            let lit = *leds.lock().unwrap();
++            let mut shown = down;
++            for i in 0..41 {
++                shown[i] |= midi_down[i];
++            }
++            let st = panel::State { lcd: &fb, enc_clicks: &enc_clicks, pot, down: &shown, leds: &lit, turning: &turning };
++            panel::draw(&mut buf, &base, &st, theme);
++        }
++        if labels && control.on {
++            control.draw_labels(&mut buf);
++        }
++        if let Some(w) = recorder.lock().unwrap().as_ref() {
++            let s = w.frames / 44_100;
++            panel::text(&mut buf, (W - 90) as f32, 12.0, &format!("REC {}:{:02}", s / 60, s % 60), 2, 0xff5050);
++        }
++        if t0.duration_since(last_frame) >= Duration::from_millis(30) || first {
++            // only the rows that changed since the last frame sent
++            let rows = (0..H).filter(|&y| first || buf[y * W..(y + 1) * W] != sent[y * W..(y + 1) * W]);
++            let (mut y0, mut y1) = (usize::MAX, 0);
++            for y in rows {
++                y0 = y0.min(y);
++                y1 = y;
++            }
++            if y0 != usize::MAX {
++                first = false;
++                last_frame = t0;
++                sent[y0 * W..(y1 + 1) * W].copy_from_slice(&buf[y0 * W..(y1 + 1) * W]);
++                let part = &buf[y0 * W..(y1 + 1) * W];
++                let bytes: &[u8] = unsafe { std::slice::from_raw_parts(part.as_ptr() as *const u8, part.len() * 4) };
++                let mut head = Vec::with_capacity(20);
++                head.extend_from_slice(b"FM1F");
++                for v in [W, H, y0, y1 - y0 + 1] {
++                    head.extend_from_slice(&(v as u32).to_le_bytes());
++                }
++                if out.write_all(&head).and_then(|_| out.write_all(bytes)).and_then(|_| out.flush()).is_err() {
++                    break; // the host closed the pipe
++                }
++            }
++        }
++        {
++            let l = control.mapper.lock().unwrap().learning().map(|t| t.to_string());
++            if l != last_learning {
++                match &l {
++                    Some(t) => eprintln!("@learning {t}"),
++                    None => { eprintln!("@learning off"); labels = false; }
++                }
++                last_learning = l;
++            }
++            let ms = midi_state.load(Ordering::Relaxed);
++            if ms != last_midi {
++                eprintln!("@midi {ms}");
++                last_midi = ms;
++            }
++        }
++        if last_status_at.elapsed() >= Duration::from_millis(500) {
++            let s = status.lock().unwrap().clone();
++            if s != last_status {
++                eprintln!("@status {s}");
++                last_status = s;
++            }
++            last_status_at = Instant::now();
++        }
++        if let Some(rest) = Duration::from_millis(16).checked_sub(t0.elapsed()) {
++            std::thread::sleep(rest);
++        }
++    }
++}
++
++/// `embed_loop`'s pointer: the press, the drag (a key's glissando and pressure, a knob's turn, the
++/// pot) as the window does it.
++#[allow(clippy::too_many_arguments)]
++fn mouse_event(pos: (f32, f32), pressed: bool, was_pressed: &mut bool, grab: &mut Option<Ctl>, last_y: &mut f32,
++               drag_acc: &mut f32, mouse_vel: &mut u8, pot: &mut u16, turning: &mut [u32; 8], enc_clicks: &mut [i32; 7],
++               tx: &mpsc::Sender<Action>) {
++    let (mx, my) = pos;
++    if pressed && !*was_pressed {
++        *grab = panel::hit(mx, my);
++        *last_y = my;
++        *drag_acc = 0.0;
++        if let Some(Ctl::Key(k)) = *grab {
++            *mouse_vel = panel::key_vel(k, my);
++        }
++    } else if pressed {
++        match *grab {
++            Some(Ctl::Key(k0)) => {
++                if let Some(Ctl::Key(k)) = panel::hit(mx, my) {
++                    let v = panel::key_vel(k, my);
++                    if k != k0 {
++                        *grab = Some(Ctl::Key(k));
++                        *mouse_vel = v;
++                    } else if v.abs_diff(*mouse_vel) >= 4 {
++                        *mouse_vel = v;
++                        let _ = tx.send(Action::Pressure { id: k, vel: v });
++                    }
++                }
++            }
++            Some(Ctl::Enc(i)) => {
++                *drag_acc += *last_y - my;
++                while *drag_acc >= DRAG_PER_CLICK {
++                    *drag_acc -= DRAG_PER_CLICK;
++                    enc_clicks[i] += 1;
++                    turning[i] = 10;
++                    let _ = tx.send(Action::Enc { enc: ENCS[i].1, clicks: 1 });
++                }
++                while *drag_acc <= -DRAG_PER_CLICK {
++                    *drag_acc += DRAG_PER_CLICK;
++                    enc_clicks[i] -= 1;
++                    turning[i] = 10;
++                    let _ = tx.send(Action::Enc { enc: ENCS[i].1, clicks: -1 });
++                }
++            }
++            Some(Ctl::Pot) => {
++                let v = (*pot as f32 + (*last_y - my) * 4.0).clamp(0.0, 1023.0) as u16;
++                if v != *pot {
++                    *pot = v;
++                    turning[7] = 10;
++                    let _ = tx.send(Action::Adc { ch: 4, value: v });
++                }
++            }
++            _ => {}
++        }
++        *last_y = my;
++    }
++    if !pressed {
++        *grab = None;
++    }
++    *was_pressed = pressed;
++}
++
+ /// F3: start a WAV of the output (in the Music folder's fm1-emu), or finish the one being written.
+ /// (The file is finished or created outside the lock, which the emulation thread takes for every
+ /// block: a slow disk must not hold up the audio.)
+--- source/fm1-emu-master/crates/fm1-live/src/wav.rs	2026-12-11 17:38:41
++++ /private/tmp/claude-501/s/601050029055/scratchpad/build/fm1-emu/crates/fm1-live/src/wav.rs	2026-12-14 10:45:55
+@@ -24,8 +24,11 @@
+     pub fn create(name: &str) -> std::io::Result<Wav> {
+         let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+             .map(|h| PathBuf::from(h).join("Music").join("fm1-emu"));
+-        let dir = home
++        // FM1_REC_DIR: the host app's choice of folder
++        let chosen = std::env::var_os("FM1_REC_DIR").filter(|d| !d.is_empty()).map(PathBuf::from);
++        let dir = chosen
+             .into_iter()
++            .chain(home)
+             .chain(std::iter::once(std::env::temp_dir().join("fm1-emu")))
+             .find(|d| std::fs::create_dir_all(d).is_ok())
+             .ok_or_else(|| std::io::Error::other("no folder to record into (Music/fm1-emu, nor the temporary folder)"))?;
+--- source/fm1-emu-master/crates/fm1-soc/src/usb.rs	2026-12-11 17:38:41
++++ /private/tmp/claude-501/s/601050029055/scratchpad/build/fm1-emu/crates/fm1-soc/src/usb.rs	2026-12-14 10:58:36
+@@ -697,6 +697,11 @@
+         self.out_q.len()
+     }
+ 
++    /// The device has a MIDI endpoint (once configured).
++    pub fn has_midi(&self) -> bool {
++        self.midi_out_ep != 0 || self.midi_in_ep & 0xf != 0
++    }
++
+     /// What the device sent the computer: complete MIDI messages.
+     pub fn midi_take(&mut self) -> Vec<Vec<u8>> {
+         let mut out = Vec::new();
+--- source/fm1-emu-master/crates/fm1-soc/src/periph.rs	2026-12-11 17:38:41
++++ /private/tmp/claude-501/s/601050029055/scratchpad/build/fm1-emu/crates/fm1-soc/src/periph.rs	2026-12-14 11:01:53
+@@ -821,6 +821,12 @@
+     fn uart_update(&mut self) {
+         let u = &self.uart;
+         self.uart_irq = (u.con0 & 0x08 != 0 && u.rpnd) || (u.con0 & 0x20 != 0 && u.otpnd) || (u.con0 & 0x04 != 0 && u.tpnd);
++    }
++
++    /// The firmware has set UART1 up to receive MIDI (receiver on, a DMA ring).
++    pub fn midi_in_ready(&self) -> bool {
++        let u = &self.uart;
++        u.con0 & 0x41 == 0x41 && u.rxeadr.wrapping_sub(u.rxsadr).wrapping_sub(1) < 0x10000
+     }
+ 
+     /// MIDI bytes waiting to arrive (the queue behind the jack).
