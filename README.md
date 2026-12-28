@@ -10,6 +10,10 @@
 
 ---
 
+<p align="center">
+  <img src="Screenshot.png" alt="FM-1 Emulator running a firmware, with the toolbar, firmware search, favourites, MIDI and preferences buttons" width="760">
+</p>
+
 ## What it is
 
 A standalone macOS app that runs the emulated **M-VAVE FM-1** synthesizer in its own window. It wraps the `fm1-live` engine from fm1-emu with a toolbar, a firmware picker, a configurable computer-keyboard mapping and a MIDI settings panel.
