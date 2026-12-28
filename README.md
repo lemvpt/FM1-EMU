@@ -23,6 +23,7 @@ The engine boots a real FM-1 firmware package (`.fwsc`), draws the front panel (
   - Lists every `.fwsc` file placed **next to the app** or in a **`firmware` folder next to the app**.
   - Works as a **search field**: type to get ranked suggestions (prefix, then substring, then in-order letters). Enter or a click loads the firmware.
   - Firmwares seen using MIDI are marked with ♪.
+  - A **★ favourites** control next to it: click the star to add or remove the loaded firmware, and the arrow lists your favourites. They also appear under Firmware ▸ Favourites (with Clear All) and in a Favourites tab in Preferences.
   - Switching firmware restarts the engine on it. Each firmware keeps its own flash (saved patches) in `~/Library/Application Support/FM-1 Emulator/`.
   - *Firmware ▸ Open Firmware File…* adds a firmware from anywhere.
 - **Play from the computer keyboard**
@@ -32,7 +33,7 @@ The engine boots a real FM-1 firmware package (`.fwsc`), draws the front panel (
 - **MIDI**
   - Choose the MIDI input devices, a channel filter, and a channel to remap incoming notes to.
   - Optional MIDI output (the firmware's USB-MIDI) to a virtual port or a real device, with its own channel.
-  - A toolbar MIDI icon lights up when the running firmware has set up its MIDI IN jack, and opens the MIDI settings.
+  - A toolbar MIDI icon shows a green dot when the running firmware has set up its MIDI IN jack, and opens the MIDI settings.
   - **MIDI learn:** right-click a knob, button or MASTER, then move or press a control on your MIDI device. Mappings are saved automatically. The footer turns red and explains what to do while learning.
 - **Audio recording** to WAV from the toolbar or a shortcut, into a folder you choose (default `~/Music/fm1-emu`).
 - **Sound and engine settings:** panel color theme, emulated clock (120–240 MHz), audio buffer size, keyboard note velocity.
